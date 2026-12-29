@@ -40,10 +40,17 @@ enum CompactU16 {
             if byte & 0x80 == 0 {
                 break  // no continuation bit — this was the last byte
             }
+            if bytesRead == 3 {
+                break  // a u16 never takes more than three bytes
+            }
         }
         // If the last consumed byte still has the continuation bit set, the
         // encoding was truncated — signal failure so callers can detect it.
         if lastByte & 0x80 != 0 {
+            return (value: 0, bytesRead: 0)
+        }
+        // Three bytes can carry 21 bits; anything above u16 is not a valid length.
+        guard value <= 65535 else {
             return (value: 0, bytesRead: 0)
         }
         return (value: value, bytesRead: bytesRead)

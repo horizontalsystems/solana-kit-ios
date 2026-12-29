@@ -28,5 +28,9 @@ let package = Package(
                 .product(name: "HsExtensions", package: "HsExtensions.Swift"),
             ]
         ),
+        .testTarget(
+            name: "SolanaKitTests",
+            dependencies: ["SolanaKit"]
+        ),
     ]
 )

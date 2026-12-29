@@ -239,12 +239,13 @@ final class TransactionManager {
     /// - Parameters:
     ///   - toAddress: Base58-encoded recipient Solana address.
     ///   - amount: Amount in lamports to transfer.
-    ///   - signer: The `Signer` that holds the sender's Ed25519 keypair.
+    ///   - signer: The signer of the sender's wallet; its key must be the kit's address.
     /// - Returns: The pending `FullTransaction` that was persisted.
     /// - Throws: `SendError.invalidAddress` if either address is malformed,
     ///   or any lower-level RPC / serialization error.
-    func sendSol(toAddress: String, amount: UInt64, signer: Signer) async throws -> FullTransaction {
+    func sendSol(toAddress: String, amount: UInt64, signer: any ISigner) async throws -> FullTransaction {
         let senderPublicKey = try senderKey()
+        try SignatureVerifier.require(signer, is: senderPublicKey)
         guard let recipientPublicKey = try? PublicKey(toAddress) else {
             throw SendError.invalidAddress(toAddress)
         }
@@ -304,13 +305,14 @@ final class TransactionManager {
     ///   - mintAddress: The SPL token mint address.
     ///   - toAddress: Base58-encoded recipient wallet address.
     ///   - amount: Raw token amount (not UI-adjusted) to transfer.
-    ///   - signer: The `Signer` that holds the sender's Ed25519 keypair.
+    ///   - signer: The signer of the sender's wallet; its key must be the kit's address.
     /// - Returns: The pending `FullTransaction` that was persisted.
     /// - Throws: `SendError.tokenAccountNotFound` if the sender has no token account for the mint,
     ///   `SendError.sameSourceAndDestination` if sender and recipient ATAs are identical,
     ///   `SendError.invalidAddress` if the recipient address is malformed.
-    func sendSpl(mintAddress: String, toAddress: String, amount: UInt64, signer: Signer) async throws -> FullTransaction {
+    func sendSpl(mintAddress: String, toAddress: String, amount: UInt64, signer: any ISigner) async throws -> FullTransaction {
         let senderPublicKey = try senderKey()
+        try SignatureVerifier.require(signer, is: senderPublicKey)
 
         guard let recipientPublicKey = try? PublicKey(toAddress) else {
             throw SendError.invalidAddress(toAddress)
@@ -463,12 +465,18 @@ final class TransactionManager {
     ///
     /// - Parameters:
     ///   - rawTransaction: Raw wire-format transaction bytes (NOT base64-encoded).
-    ///   - signer: The `Signer` holding the fee-payer's Ed25519 keypair.
+    ///   - signer: The signer of the fee payer; its key must be the first account key.
     /// - Returns: The pending `FullTransaction` that was broadcast and persisted.
     /// - Throws: Serialization errors or RPC errors on broadcast failure.
-    func sendRawTransaction(rawTransaction: Data, signer: Signer) async throws -> FullTransaction {
+    func sendRawTransaction(rawTransaction: Data, signer: any ISigner) async throws -> FullTransaction {
         // 1. Deserialize.
         var (signatures, message) = try SolanaSerializer.deserialize(transactionData: rawTransaction)
+
+        // The signature goes into slot 0, so the signer has to be the fee payer.
+        guard let feePayer = message.accountKeys.first else {
+            throw SolanaSerializer.SerializerError.invalidTransactionData("No account keys")
+        }
+        try SignatureVerifier.require(signer, is: feePayer)
 
         // 1b. Refresh the recent blockhash just before signing. Externally-built transactions
         //     routinely outlive their embedded blockhash (~60-90s) while the user reviews a
@@ -492,8 +500,8 @@ final class TransactionManager {
         //    For V0 messages `serialize(message:)` prepends 0x80, matching the wire format.
         let messageBytes = SolanaSerializer.serialize(message: message)
 
-        // 3. Sign with the fee payer's key.
-        let signature = try signer.sign(data: messageBytes)
+        // 3. Sign with the fee payer's key and verify the result before it is used.
+        let signature = try await SignatureVerifier.signature(message: messageBytes, signer: signer, publicKey: feePayer)
 
         // 4. Replace the fee-payer signature slot (always index 0).
         if signatures.isEmpty {
@@ -506,7 +514,9 @@ final class TransactionManager {
         let txData = try SolanaSerializer.serialize(signatures: signatures, message: message)
         let base64Tx = txData.base64EncodedString()
 
-        // 6. Broadcast.
+        // 6. Broadcast. A signer may return a signature after the caller cancelled the send,
+        //    so cancellation is checked here, after signing and before anything is submitted.
+        try Task.checkCancellation()
         let txHash = try await rpcApiProvider.sendTransaction(serializedBase64: base64Tx)
 
         // 7. lastValidBlockHeight for pending-expiry tracking. When step 1b rewrote the message,
@@ -589,14 +599,14 @@ final class TransactionManager {
         feePayer: PublicKey,
         instructions: [TransactionInstruction],
         recentBlockhash: String,
-        signer: Signer
+        signer: any ISigner
     ) async throws -> (base64Tx: String, txHash: String) {
         let messageBytes = try SolanaSerializer.serializeMessage(
             feePayer: feePayer,
             instructions: instructions,
             recentBlockhash: recentBlockhash
         )
-        let signature = try signer.sign(data: messageBytes)
+        let signature = try await SignatureVerifier.signature(message: messageBytes, signer: signer, publicKey: feePayer)
         let txData = try SolanaSerializer.buildTransaction(
             feePayer: feePayer,
             instructions: instructions,
@@ -604,6 +614,9 @@ final class TransactionManager {
             signatures: [signature]
         )
         let base64Tx = txData.base64EncodedString()
+
+        // A signer may return a signature after the caller cancelled the send.
+        try Task.checkCancellation()
         let txHash = try await rpcApiProvider.sendTransaction(serializedBase64: base64Tx)
         return (base64Tx, txHash)
     }
