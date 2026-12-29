@@ -3,7 +3,7 @@ import Foundation
 import HdWalletKit
 import HsCryptoKit
 
-public class Signer {
+public final class Signer: ISigner, @unchecked Sendable {
     private let signingKey: Curve25519.Signing.PrivateKey
 
     init(signingKey: Curve25519.Signing.PrivateKey) {
@@ -14,6 +14,14 @@ public class Signer {
         // swiftlint:disable:next force_try
         let key = try! PublicKey(data: signingKey.publicKey.rawRepresentation)
         return Address(publicKey: key)
+    }
+
+    public var publicKey: Data {
+        signingKey.publicKey.rawRepresentation
+    }
+
+    public func sign(message: Data) async throws -> Data {
+        try sign(data: message)
     }
 
     public func sign(data: Data) throws -> Data {
@@ -36,6 +44,7 @@ public class Signer {
 }
 
 public extension Signer {
+    @available(*, deprecated, message: "Implement ISigner so the seed never reaches the kit, and pass it to the Kit methods taking `any ISigner`")
     static func instance(seed: Data, coinType: UInt32 = 501, xPrivKey: UInt32 = 0, purpose: Purpose = .bip44, curve: DerivationCurve = .ed25519) throws -> Signer {
         let signingKey = try deriveSigningKey(seed: seed, coinType: coinType, xPrivKey: xPrivKey, purpose: purpose, curve: curve)
         return Signer(signingKey: signingKey)
@@ -46,6 +55,14 @@ public extension Signer {
         // swiftlint:disable:next force_try
         let key = try! PublicKey(data: signingKey.publicKey.rawRepresentation)
         return Address(publicKey: key)
+    }
+
+    static func address(publicKey: Data) throws -> Address {
+        guard publicKey.count == 32, (try? Curve25519.Signing.PublicKey(rawRepresentation: publicKey)) != nil else {
+            throw Kit.SignError.invalidPublicKey
+        }
+
+        return try Address(publicKey: PublicKey(data: Data(publicKey)))
     }
 
     static func privateKey(seed: Data, coinType: UInt32 = 501, xPrivKey: UInt32 = 0, purpose: Purpose = .bip44, curve: DerivationCurve = .ed25519) throws -> Data {

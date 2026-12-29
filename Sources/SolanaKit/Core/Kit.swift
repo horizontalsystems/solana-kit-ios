@@ -185,16 +185,17 @@ public class Kit {
 
     /// Builds, signs, broadcasts, and persists a pending SOL transfer.
     ///
-    /// The caller constructs their own `Signer` instance (holding the private key) and passes
-    /// it in. `Kit` never owns or stores key material.
+    /// The caller passes its own `ISigner`. `Kit` never owns or stores key material, and the
+    /// signer only receives the serialized message to sign.
     ///
     /// - Parameters:
     ///   - toAddress: Base58-encoded recipient Solana address.
     ///   - amount: Transfer amount in lamports.
-    ///   - signer: An Ed25519 `Signer` for the sender's wallet.
+    ///   - signer: The signer of the sender's wallet. Its public key must be the kit's address;
+    ///     the signature is verified before the transaction is broadcast (`Kit.SignError`).
     /// - Returns: The pending `FullTransaction` that was broadcast and persisted.
     /// - Throws: `SendError` for invalid addresses or failed broadcasts.
-    public func sendSol(toAddress: String, amount: UInt64, signer: Signer) async throws -> FullTransaction {
+    public func sendSol(toAddress: String, amount: UInt64, signer: any ISigner) async throws -> FullTransaction {
         try await transactionManager.sendSol(toAddress: toAddress, amount: amount, signer: signer)
     }
 
@@ -203,17 +204,18 @@ public class Kit {
     /// If the recipient has no Associated Token Account for the given mint, a
     /// `CreateIdempotent` instruction is prepended automatically (matching Android behaviour).
     ///
-    /// The caller constructs their own `Signer` instance and passes it in.
+    /// The caller passes its own `ISigner`, which only receives the serialized message to sign.
     ///
     /// - Parameters:
     ///   - mintAddress: The SPL token mint address.
     ///   - toAddress: Base58-encoded recipient wallet address.
     ///   - amount: Raw (non-UI-adjusted) token amount to transfer.
-    ///   - signer: An Ed25519 `Signer` for the sender's wallet.
+    ///   - signer: The signer of the sender's wallet. Its public key must be the kit's address;
+    ///     the signature is verified before the transaction is broadcast (`Kit.SignError`).
     /// - Returns: The pending `FullTransaction` that was broadcast and persisted.
     /// - Throws: `SendError` for missing sender token accounts, same-address sends, or
     ///   invalid addresses.
-    public func sendSpl(mintAddress: String, toAddress: String, amount: UInt64, signer: Signer) async throws -> FullTransaction {
+    public func sendSpl(mintAddress: String, toAddress: String, amount: UInt64, signer: any ISigner) async throws -> FullTransaction {
         try await transactionManager.sendSpl(mintAddress: mintAddress, toAddress: toAddress, amount: amount, signer: signer)
     }
 
@@ -228,12 +230,13 @@ public class Kit {
     ///
     /// - Parameters:
     ///   - rawTransaction: Raw wire-format transaction bytes (NOT base64-encoded).
-    ///   - signer: An Ed25519 `Signer` for the fee-payer's wallet.
+    ///   - signer: The signer of the fee payer. Its public key must be the first account key;
+    ///     the signature is verified before the transaction is broadcast (`Kit.SignError`).
     /// - Returns: The pending `FullTransaction` that was broadcast and persisted.
     /// - Throws: Serialization errors or RPC errors on broadcast failure.
     ///
     /// Mirrors Android `SolanaKit.sendRawTransaction()`.
-    public func sendRawTransaction(rawTransaction: Data, signer: Signer) async throws -> FullTransaction {
+    public func sendRawTransaction(rawTransaction: Data, signer: any ISigner) async throws -> FullTransaction {
         try await transactionManager.sendRawTransaction(rawTransaction: rawTransaction, signer: signer)
     }
 
@@ -557,21 +560,48 @@ public class Kit {
     /// - Throws: `SignRawTransactionError.signerNotRequired` if `signer` is not a required signer;
     ///   `SolanaSerializer.SerializerError` on malformed input.
     public static func sign(rawTransaction: Data, signer: Signer) throws -> (transaction: Data, signature: Data) {
-        var (signatures, message) = try SolanaSerializer.deserialize(transactionData: rawTransaction)
-        let requiredCount = Int(message.header.numRequiredSignatures)
+        let signing = try RawTransactionSigning(rawTransaction: rawTransaction, publicKey: signer.address.publicKey)
+        return try signing.signed(with: signer.sign(data: signing.messageBytes))
+    }
 
-        guard let index = message.accountKeys.prefix(requiredCount).firstIndex(of: signer.address.publicKey) else {
-            throw SignRawTransactionError.signerNotRequired(signer.address.base58)
+    /// Signs a raw serialized transaction through an external signer without modifying its message.
+    ///
+    /// Behaves like `sign(rawTransaction:signer:)`: the signature goes into the slot of `signer.publicKey`
+    /// among the required signers, other signatures and the recent blockhash are left untouched.
+    /// The label differs (`with:`) because an `async` overload with the same labels would be
+    /// preferred in every async context and break existing calls of the synchronous one.
+    /// The signer receives the serialized message of the transaction. Its signature is verified
+    /// against these bytes and `signer.publicKey` before the transaction is returned.
+    ///
+    /// - Throws: `SignRawTransactionError.signerNotRequired` if the signer's key is not a required
+    ///   signer; `Kit.SignError` if the public key or the returned signature is not valid;
+    ///   `SolanaSerializer.SerializerError` on malformed input; the signer's own error unchanged.
+    public static func sign(rawTransaction: Data, with signer: any ISigner) async throws -> (transaction: Data, signature: Data) {
+        let signing = try RawTransactionSigning(rawTransaction: rawTransaction, publicKey: SignatureVerifier.publicKey(of: signer))
+        return try signing.signed(with: await signer.sign(message: signing.messageBytes))
+    }
+
+    /// Signs arbitrary bytes (an off-chain message, e.g. WalletConnect `solana_signMessage`)
+    /// through an external signer and verifies the result against `signer.publicKey`.
+    ///
+    /// A signature over the serialized message of a transaction authorizes that transaction.
+    /// Bytes that parse as a legacy or v0 transaction message, or as a whole serialized
+    /// transaction, are therefore refused before the signer is asked. Other bytes reach the
+    /// signer exactly as given.
+    ///
+    /// - Returns: The raw 64-byte Ed25519 signature.
+    /// - Throws: `Kit.SignError.messageIsTransaction` for bytes that parse as a transaction;
+    ///   `Kit.SignError` if the public key or the returned signature is not valid;
+    ///   the signer's own error unchanged.
+    public static func sign(message: Data, signer: any ISigner) async throws -> Data {
+        guard (try? SolanaSerializer.deserialize(messageData: message)) == nil,
+              (try? SolanaSerializer.deserialize(transactionData: message)) == nil
+        else {
+            throw SignError.messageIsTransaction
         }
 
-        if signatures.count < requiredCount {
-            signatures += Array(repeating: Data(repeating: 0, count: 64), count: requiredCount - signatures.count)
-        }
-
-        let signature = try signer.sign(data: SolanaSerializer.serialize(message: message))
-        signatures[index] = signature
-
-        return (try SolanaSerializer.serialize(signatures: signatures, message: message), signature)
+        let publicKey = try SignatureVerifier.publicKey(of: signer)
+        return try await SignatureVerifier.signature(message: message, signer: signer, publicKey: publicKey)
     }
 
     // MARK: - Static cleanup
@@ -663,7 +693,7 @@ public enum SendError: Error {
 
 // MARK: - SignRawTransactionError
 
-/// Errors thrown by `Kit.sign(rawTransaction:signer:)`.
+/// Errors thrown by `Kit.sign(rawTransaction:signer:)` and `Kit.sign(rawTransaction:with:)`. See also `Kit.SignError`.
 public enum SignRawTransactionError: Error {
     /// The signer's address is not among the transaction's required signers.
     case signerNotRequired(String)
